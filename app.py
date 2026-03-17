@@ -4,12 +4,19 @@ ChineseRealTalk — 소셜미디어 중국어 텍스트 교육화 플랫폼
 
 논문: "살아있는 중국어 교재를 만드는 LLM —
        소셜미디어 텍스트의 교육적 변환과 활용"
+
+v1.1 — HSK 어휘 검증 모듈 탑재
 """
 
 import os
 import json
 import streamlit as st
 from utils.llm import call_llm
+from utils.hsk_validator import (
+    validate_hsk_level,
+    format_validation_report,
+    get_level_vocab_hint,
+)
 
 
 def get_secret(key: str) -> str:
@@ -18,6 +25,7 @@ def get_secret(key: str) -> str:
         return st.secrets[key]
     except (KeyError, FileNotFoundError):
         return os.getenv(key, "")
+
 from utils.prompts import (
     ADAPT_SYSTEM, ADAPT_USER,
     GLOSS_SYSTEM, GLOSS_USER,
@@ -70,6 +78,9 @@ html, body, [class*="css"] {
 }
 .card-green {
     border-left: 4px solid #27AE60;
+}
+.card-orange {
+    border-left: 4px solid #E67E22;
 }
 .tag {
     display: inline-block;
@@ -144,6 +155,16 @@ with st.sidebar:
                           help="변환·주석·문항 생성 시 기준이 되는 학습자 HSK 수준")
 
     st.divider()
+    st.markdown("### 🔬 HSK 어휘 검증")
+    enable_validation = st.toggle("생성 결과 어휘 검증", value=True,
+                                   help="LLM 생성 결과의 어휘가 목표 HSK 등급 범위 내인지 자동 검증합니다.")
+    st.caption(
+        "📊 어휘 데이터: 11,498개\n"
+        "출처: [complete-hsk-vocabulary](https://github.com/drkameleon/complete-hsk-vocabulary) · "
+        "[hsk30](https://github.com/ivankra/hsk30)"
+    )
+
+    st.divider()
     st.markdown("""
     **논문 연계 프로젝트**
     """)
@@ -154,13 +175,18 @@ with st.sidebar:
 # ─────────────────────────────────────────────
 st.markdown('<p class="main-title">🀄 ChineseRealTalk</p>', unsafe_allow_html=True)
 st.markdown(
-    '<p class="sub-title">소셜미디어 중국어 텍스트를 LLM으로 교육 자료로 변환하는 인터랙티브 플랫폼</p>',
+    '<p class="sub-title">소셜미디어 중국어 텍스트를 LLM으로 교육 자료로 변환하는 인터랙티브 플랫폼 · HSK 어휘 검증 탑재</p>',
     unsafe_allow_html=True
 )
 
 if not api_key:
     st.info("👈 왼쪽 사이드바에서 API Key를 먼저 입력해 주세요.")
     st.stop()
+
+# ─────────────────────────────────────────────
+# 어휘 힌트 (프롬프트 삽입용)
+# ─────────────────────────────────────────────
+vocab_hint = get_level_vocab_hint(hsk_level, max_words=80)
 
 # ─────────────────────────────────────────────
 # 예시 텍스트
@@ -171,6 +197,21 @@ EXAMPLE_TEXTS = {
     "微信公众号 — 사회이슈": "内卷严重的今天，很多年轻人选择躺平。但是，佛系生活真的能解决问题吗？还是说，这只是一种自我麻痹？欢迎在评论区分享你的看法。",
     "직접 입력": "",
 }
+
+# ─────────────────────────────────────────────
+# 검증 결과 표시 헬퍼
+# ─────────────────────────────────────────────
+def show_validation(text: str, label: str = ""):
+    """LLM 생성 결과에 대한 HSK 어휘 검증 결과를 표시."""
+    if not enable_validation:
+        return
+    result = validate_hsk_level(text, hsk_level)
+    report = format_validation_report(result)
+    with st.expander(f"🔬 HSK 어휘 검증 결과 {label}", expanded=(result.compliance_rate < 0.9)):
+        st.markdown(report)
+        # 적합률 프로그레스 바
+        color = "green" if result.compliance_rate >= 0.9 else "orange" if result.compliance_rate >= 0.7 else "red"
+        st.progress(min(result.compliance_rate, 1.0))
 
 # ─────────────────────────────────────────────
 # 탭 구성
@@ -197,7 +238,7 @@ with tab1:
     with col1:
         st.markdown("#### 원문 입력")
         example_choice = st.selectbox("예시 텍스트 선택", list(EXAMPLE_TEXTS.keys()), key="adapt_example")
-        
+
         if example_choice == "직접 입력":
             input_text = st.text_area(
                 "중국어 소셜미디어 텍스트 붙여넣기",
@@ -222,7 +263,7 @@ with tab1:
                 try:
                     result = call_llm(
                         ADAPT_SYSTEM,
-                        ADAPT_USER.format(hsk_level=hsk_level, text=input_text),
+                        ADAPT_USER.format(hsk_level=hsk_level, text=input_text, vocab_hint=vocab_hint),
                         provider,
                         api_key,
                         model,
@@ -231,6 +272,9 @@ with tab1:
                         f'<div class="card card-red">{result.replace(chr(10), "<br>")}</div>',
                         unsafe_allow_html=True
                     )
+                    # HSK 어휘 검증
+                    show_validation(result, "(변환 결과)")
+
                     st.download_button(
                         "⬇️ 결과 다운로드 (.txt)",
                         data=f"[원문]\n{input_text}\n\n[HSK {hsk_level}급 변환]\n{result}",
@@ -298,21 +342,13 @@ with tab2:
                     items = json.loads(clean)
 
                     # ── 필드명 정규화 ──────────────────────────────
-                    # LLM이 '병音', 'pinyin', 'Pinyin' 등 다양한 표기를
-                    # 반환할 수 있으므로 표준 키로 통일시킴
                     FIELD_MAP = {
-                        # 표현
                         "表现": "표현", "词语": "표현", "word": "표현", "expression": "표현",
-                        # 병음
                         "병音": "병음", "pinyin": "병음", "Pinyin": "병음",
                         "拼音": "병음", "병인": "병음",
-                        # 유형
                         "type": "유형", "类型": "유형", "분류": "유형",
-                        # 의미
                         "meaning": "의미", "意义": "의미", "뜻": "의미", "설명": "의미",
-                        # 예문
                         "example": "예문", "例句": "예문", "예시": "예문",
-                        # HSK등급
                         "HSK": "HSK등급", "hsk": "HSK등급", "hsk_level": "HSK등급",
                         "level": "HSK등급", "등급": "HSK등급", "HSK级别": "HSK등급",
                     }
@@ -321,7 +357,6 @@ with tab2:
                         return {FIELD_MAP.get(k, k): v for k, v in d.items()}
 
                     items = [normalize_item(item) for item in items]
-                    # ───────────────────────────────────────────────
 
                     type_colors = {
                         "신조어": "tag",
@@ -355,8 +390,8 @@ with tab2:
                     writer = csv.DictWriter(
                         output,
                         fieldnames=FIELDNAMES,
-                        extrasaction="ignore",   # 정규화 후 남은 미지 키 무시
-                        restval="",              # 누락 필드는 빈 문자열
+                        extrasaction="ignore",
+                        restval="",
                     )
                     writer.writeheader()
                     writer.writerows(items)
@@ -368,7 +403,6 @@ with tab2:
                     )
 
                 except json.JSONDecodeError:
-                    # JSON 파싱 실패 시 원문 표시
                     st.markdown(
                         f'<div class="card card-blue">{raw.replace(chr(10), "<br>")}</div>',
                         unsafe_allow_html=True
@@ -430,6 +464,7 @@ with tab3:
                             quiz_types=types_str,
                             q_count=q_count,
                             text=quiz_input,
+                            vocab_hint=vocab_hint,
                         ),
                         provider,
                         api_key,
@@ -439,6 +474,9 @@ with tab3:
                         f'<div class="card card-green">{result.replace(chr(10), "<br>")}</div>',
                         unsafe_allow_html=True
                     )
+                    # HSK 어휘 검증
+                    show_validation(result, "(문항 내 중국어)")
+
                     st.download_button(
                         "⬇️ 수업 자료 다운로드 (.txt)",
                         data=f"[텍스트]\n{quiz_input}\n\n[HSK {hsk_level}급 읽기 후 활동]\n{result}",
@@ -461,6 +499,6 @@ with tab3:
 # ─────────────────────────────────────────────
 st.divider()
 st.caption(
-    "ChineseRealTalk v0.1 · 박민준 교수 (덕성여자대학교) · "
+    "ChineseRealTalk v1.1 (HSK 어휘 검증 탑재) · 박민준 교수 (덕성여자대학교) · "
     "논문: '살아있는 중국어 교재를 만드는 LLM' (AI와 중국어 교육, 2026)"
 )
